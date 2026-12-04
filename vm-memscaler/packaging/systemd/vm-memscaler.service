@@ -1,0 +1,28 @@
+[Unit]
+Description=Dynamic host-side memory auto-scaler for libvirt/QEMU VMs
+Documentation=https://github.com/Faraclas/adaptive-src/blob/main/vm-memscaler/README.md
+After=libvirtd.service virtqemud.service virtqemud.socket
+Wants=virtqemud.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/bin/vm-memscaler --config /etc/vm-memscaler.toml check-config
+ExecStart=/usr/bin/vm-memscaler --config /etc/vm-memscaler.toml run
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ReadOnlyPaths=/etc/vm-memscaler.toml
+
+[Install]
+WantedBy=multi-user.target

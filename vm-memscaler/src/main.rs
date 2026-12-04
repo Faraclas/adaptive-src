@@ -1,0 +1,215 @@
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+use vm_memscaler::backend::{MemoryBackend, VirshBackend};
+use vm_memscaler::config::{Config, DEFAULT_CONFIG_PATH, is_valid_log_level};
+use vm_memscaler::controller::{CycleContext, VmController, step_vm};
+use vm_memscaler::host::read_host_memory;
+use vm_memscaler::status::{collect_status, print_status};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "vm-memscaler",
+    version,
+    about = "Dynamic host-side memory auto-scaler for libvirt/QEMU VMs"
+)]
+struct Cli {
+    /// Path to configuration file
+    #[arg(short, long, global = true, default_value = DEFAULT_CONFIG_PATH)]
+    config: PathBuf,
+
+    /// Override libvirt connection URI
+    #[arg(long, global = true)]
+    uri: Option<String>,
+
+    /// Override log level (error, warn, info, debug, trace)
+    #[arg(long, global = true)]
+    log_level: Option<String>,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run the memory auto-scaling control loop
+    Run {
+        /// Compute and log planned adjustments without calling virsh setmem
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Run a single evaluation cycle and exit
+        #[arg(long)]
+        once: bool,
+    },
+    /// Show current VM memory telemetry and computed targets
+    Status {
+        /// Output status report as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate configuration file and exit
+    CheckConfig,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    if let Some(level) = &cli.log_level
+        && !is_valid_log_level(level)
+    {
+        bail!(
+            "invalid --log-level '{}': expected one of error, warn, info, debug, trace",
+            level
+        );
+    }
+
+    let mut cfg = Config::load(&cli.config)?;
+    if let Some(uri) = cli.uri {
+        if uri.trim().is_empty() {
+            bail!("--uri must not be empty");
+        }
+        cfg.daemon.libvirt_uri = uri;
+    }
+
+    let effective_level = cli.log_level.as_deref().unwrap_or(&cfg.daemon.log_level);
+
+    init_logging(effective_level)?;
+
+    let backend = VirshBackend::new(
+        &cfg.daemon.virsh_bin,
+        &cfg.daemon.libvirt_uri,
+        Duration::from_secs(cfg.daemon.virsh_timeout_sec),
+    );
+
+    match cli.command {
+        Commands::CheckConfig => {
+            let vms = cfg.resolved_vms();
+            println!(
+                "Configuration {} is valid (uri={}, poll={}s, vms={})",
+                cli.config.display(),
+                cfg.daemon.libvirt_uri,
+                cfg.daemon.poll_interval_sec,
+                vms.len()
+            );
+            Ok(())
+        }
+        Commands::Status { json } => {
+            let report = collect_status(&cfg, &backend);
+            print_status(&report, json)
+        }
+        Commands::Run { dry_run, once } => run_daemon(&cfg, &backend, dry_run, once),
+    }
+}
+
+fn init_logging(default_level: &str) -> Result<()> {
+    let filter = EnvFilter::try_from_default_env()
+        .or_else(|_| EnvFilter::try_new(default_level))
+        .context("failed to initialize log filter")?;
+
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false);
+
+    if std::env::var_os("JOURNAL_STREAM").is_some() {
+        builder.without_time().init();
+    } else {
+        builder.init();
+    }
+    Ok(())
+}
+
+fn run_daemon(cfg: &Config, backend: &dyn MemoryBackend, dry_run: bool, once: bool) -> Result<()> {
+    let running = Arc::new(AtomicBool::new(true));
+    if !once {
+        let flag = Arc::clone(&running);
+        ctrlc::set_handler(move || {
+            flag.store(false, Ordering::SeqCst);
+        })
+        .context("failed to install signal handler")?;
+    }
+
+    let policies = cfg.resolved_vms();
+    if policies.is_empty() {
+        warn!("no [vms.<name>] entries configured; daemon will idle without scaling any VM");
+    }
+
+    info!(
+        uri = %cfg.daemon.libvirt_uri,
+        poll_interval_sec = cfg.daemon.poll_interval_sec,
+        dry_run,
+        vm_count = policies.len(),
+        "vm-memscaler starting"
+    );
+
+    let mut controllers: BTreeMap<String, VmController> = policies
+        .iter()
+        .map(|p| (p.name.clone(), VmController::new()))
+        .collect();
+    let mut was_under_pressure = false;
+    let poll_interval = Duration::from_secs(cfg.daemon.poll_interval_sec);
+
+    loop {
+        let cycle_start = Instant::now();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let host = read_host_memory(&cfg.host_pressure);
+        if host.under_pressure != was_under_pressure {
+            if host.under_pressure {
+                warn!(
+                    reason = host.reason.as_deref().unwrap_or("pressure"),
+                    "host memory pressure detected; accelerating idle VM shrink"
+                );
+            } else {
+                info!("host memory pressure cleared");
+            }
+            was_under_pressure = host.under_pressure;
+        }
+
+        let ctx = CycleContext {
+            now: cycle_start,
+            now_unix,
+            host: &host,
+            host_cfg: &cfg.host_pressure,
+        };
+
+        for policy in &policies {
+            let ctrl = controllers
+                .get_mut(&policy.name)
+                .expect("controller registered for every policy");
+
+            step_vm(ctrl, backend, policy, ctx, dry_run);
+        }
+
+        if once || !running.load(Ordering::SeqCst) {
+            break;
+        }
+
+        let elapsed = cycle_start.elapsed();
+        let mut remaining = poll_interval.saturating_sub(elapsed);
+        while !remaining.is_zero() && running.load(Ordering::SeqCst) {
+            let slice = remaining.min(Duration::from_millis(200));
+            thread::sleep(slice);
+            remaining = remaining.saturating_sub(slice);
+        }
+
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+
+    info!("vm-memscaler stopped");
+    Ok(())
+}

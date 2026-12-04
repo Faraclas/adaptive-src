@@ -1,0 +1,41 @@
+# Example host-side memory auto-scaler configuration for two Windows 11 VMs.
+
+[daemon]
+libvirt_uri = "qemu:///system"
+poll_interval_sec = 5
+log_level = "info"
+virsh_bin = "virsh"
+virsh_timeout_sec = 10
+
+[host_pressure]
+enabled = true
+min_available_gib = 16.0
+psi_some_avg10_threshold = 5.0
+idle_scale = 0.35
+target_headroom_scale = 0.75
+
+[defaults]
+enabled = true
+mode = "virtio-balloon"
+min_gib = 12.0
+max_gib = 32.0
+low_headroom_gib = 3.0
+target_headroom_gib = 5.0
+hysteresis_gib = 1.5
+grow_step_min_gib = 4.0
+grow_step_max_gib = 8.0
+shrink_step_gib = 1.5
+shrink_idle_sec = 90
+shrink_cooldown_sec = 20
+grow_cooldown_sec = 10
+stats_max_age_sec = 20
+swap_out_spike_kib = 32768
+major_fault_spike = 500
+min_change_mib = 256
+alignment_mib = 128
+
+[vms.win11-a]
+# Inherits defaults (12-32 GiB, virtio-balloon)
+
+[vms.win11-b]
+# Inherits defaults (12-32 GiB, virtio-balloon)
