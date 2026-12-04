@@ -78,6 +78,7 @@ pub struct VmController {
     last_shrink_at: Option<Instant>,
     prev_swap_out: Option<u64>,
     prev_major_fault: Option<u64>,
+    last_action_stats_update: Option<u64>,
     pub last_logged_tag: Option<&'static str>,
 }
 
@@ -86,10 +87,36 @@ impl VmController {
         Self::default()
     }
 
-    fn reset_transient(&mut self) {
+    pub fn reset_transient(&mut self) {
         self.idle_since = None;
         self.prev_swap_out = None;
         self.prev_major_fault = None;
+        self.last_action_stats_update = None;
+    }
+
+    fn reset_lifecycle(&mut self) {
+        self.reset_transient();
+        self.last_grow_at = None;
+        self.last_shrink_at = None;
+    }
+
+    pub fn commit_action(
+        &mut self,
+        now: Instant,
+        decision: &Decision,
+        stats_last_update: Option<u64>,
+    ) {
+        match decision {
+            Decision::Grow { .. } => {
+                self.last_grow_at = Some(now);
+                self.last_action_stats_update = stats_last_update;
+            }
+            Decision::Shrink { .. } => {
+                self.last_shrink_at = Some(now);
+                self.last_action_stats_update = stats_last_update;
+            }
+            Decision::Skip { .. } | Decision::Hold { .. } => {}
+        }
     }
 
     pub fn evaluate(
@@ -104,7 +131,7 @@ impl VmController {
         let host = ctx.host;
         let host_cfg = ctx.host_cfg;
         if !policy.enabled {
-            self.reset_transient();
+            self.reset_lifecycle();
             return Decision::Skip {
                 tag: "disabled",
                 reason: "disabled in config".to_string(),
@@ -112,7 +139,7 @@ impl VmController {
         }
 
         let Some(domain) = domain else {
-            self.reset_transient();
+            self.reset_lifecycle();
             return Decision::Skip {
                 tag: "missing_domain",
                 reason: "domain not found in libvirt".to_string(),
@@ -120,7 +147,7 @@ impl VmController {
         };
 
         if domain.state != DomainState::Running {
-            self.reset_transient();
+            self.reset_lifecycle();
             return Decision::Skip {
                 tag: "not_running",
                 reason: format!("domain state is '{}'", domain.state),
@@ -128,7 +155,7 @@ impl VmController {
         }
 
         let Some(stats) = stats else {
-            self.idle_since = None;
+            self.reset_transient();
             return Decision::Hold {
                 tag: "missing_stats",
                 reason: "memstat unavailable".to_string(),
@@ -141,7 +168,7 @@ impl VmController {
             stats.available_kib,
             stats.last_update,
         ) else {
-            self.idle_since = None;
+            self.reset_transient();
             return Decision::Hold {
                 tag: "incomplete_stats",
                 reason: "missing actual/usable/available/last_update".to_string(),
@@ -149,7 +176,7 @@ impl VmController {
         };
 
         if actual == 0 || available == 0 {
-            self.idle_since = None;
+            self.reset_transient();
             return Decision::Hold {
                 tag: "zero_stats",
                 reason: "balloon stats report 0 memory".to_string(),
@@ -158,7 +185,7 @@ impl VmController {
 
         let age_sec = now_unix.saturating_sub(last_update);
         if age_sec > policy.stats_max_age_sec {
-            self.idle_since = None;
+            self.reset_transient();
             return Decision::Hold {
                 tag: "stale_stats",
                 reason: format!(
@@ -167,6 +194,16 @@ impl VmController {
                 ),
             };
         }
+
+        if self.last_action_stats_update == Some(last_update) {
+            return Decision::Hold {
+                tag: "awaiting_fresh_stats",
+                reason: format!(
+                    "awaiting fresh dommemstat after last resize (last_update={last_update})"
+                ),
+            };
+        }
+        self.last_action_stats_update = None;
 
         let effective_max = policy.max_kib().min(domain.max_memory_kib);
         let effective_min = policy.min_kib().min(effective_max);
@@ -193,7 +230,6 @@ impl VmController {
             self.idle_since = None;
             let target = align_up_kib(effective_min, align_kib).min(effective_max);
             if target > actual {
-                self.last_grow_at = Some(now);
                 return Decision::Grow {
                     current_kib: actual,
                     target_kib: target,
@@ -209,7 +245,6 @@ impl VmController {
             self.idle_since = None;
             let target = align_down_kib(effective_max, align_kib).max(effective_min);
             if actual > target {
-                self.last_shrink_at = Some(now);
                 return Decision::Shrink {
                     current_kib: actual,
                     target_kib: target,
@@ -264,7 +299,6 @@ impl VmController {
                 if fault_spike {
                     triggers.push(format!("major_fault +{major_fault_delta}"));
                 }
-                self.last_grow_at = Some(now);
                 return Decision::Grow {
                     current_kib: actual,
                     target_kib: target,
@@ -282,12 +316,14 @@ impl VmController {
         let (eff_target_headroom_kib, eff_idle_sec, eff_cooldown_sec) = if host.under_pressure {
             let scaled_headroom = (policy.target_headroom_gib * host_cfg.target_headroom_scale)
                 .max(policy.low_headroom_gib);
-            let scaled_idle = (policy.shrink_idle_sec as f64 * host_cfg.idle_scale)
-                .round()
-                .max(5.0) as u64;
-            let scaled_cd = (policy.shrink_cooldown_sec as f64 * host_cfg.idle_scale)
-                .round()
-                .max(5.0) as u64;
+            let scaled_idle = ((policy.shrink_idle_sec as f64 * host_cfg.idle_scale).round()
+                as u64)
+                .max(5)
+                .min(policy.shrink_idle_sec);
+            let scaled_cd = ((policy.shrink_cooldown_sec as f64 * host_cfg.idle_scale).round()
+                as u64)
+                .max(5)
+                .min(policy.shrink_cooldown_sec);
             (gib_to_kib(scaled_headroom), scaled_idle, scaled_cd)
         } else {
             (
@@ -370,7 +406,6 @@ impl VmController {
             align_down_kib(stepped, align_kib).clamp(ideal.min(effective_max), effective_max);
 
         if actual > target && actual - target >= min_change_kib {
-            self.last_shrink_at = Some(now);
             let pressure_note = if host.under_pressure {
                 " [host pressure]"
             } else {
@@ -410,6 +445,7 @@ pub fn step_vm(
     let domain = match backend.domain_info(&policy.name) {
         Ok(d) => d,
         Err(err) => {
+            ctrl.reset_transient();
             if ctrl.last_logged_tag != Some("backend_error") {
                 tracing::warn!(vm = %policy.name, error = %err, "failed to query domain info");
                 ctrl.last_logged_tag = Some("backend_error");
@@ -425,11 +461,15 @@ pub fn step_vm(
         Some(d) if d.state.is_running() => match backend.memstat(&policy.name) {
             Ok(s) => Some(s),
             Err(err) => {
+                ctrl.reset_transient();
                 if ctrl.last_logged_tag != Some("memstat_error") {
                     tracing::warn!(vm = %policy.name, error = %err, "failed to query dommemstat");
                     ctrl.last_logged_tag = Some("memstat_error");
                 }
-                None
+                return Decision::Hold {
+                    tag: "memstat_error",
+                    reason: err.to_string(),
+                };
             }
         },
         _ => None,
@@ -458,8 +498,13 @@ pub fn step_vm(
                 reason = %reason,
                 "{prefix}memory adjustment"
             );
-            if !dry_run && let Err(err) = backend.set_memory(&policy.name, policy, *target_kib) {
+            let stats_lu = stats.as_ref().and_then(|s| s.last_update);
+            if dry_run {
+                ctrl.commit_action(ctx.now, &decision, stats_lu);
+            } else if let Err(err) = backend.set_memory(&policy.name, policy, *target_kib) {
                 tracing::warn!(vm = %policy.name, error = %err, "failed to apply memory change");
+            } else {
+                ctrl.commit_action(ctx.now, &decision, stats_lu);
             }
             ctrl.last_logged_tag = Some(decision.tag());
         }
@@ -512,25 +557,46 @@ mod tests {
     const GIB: u64 = 1024 * 1024;
 
     struct MockBackend {
-        domain: Option<DomainInfo>,
-        stats: MemStat,
+        domain: Result<Option<DomainInfo>, String>,
+        stats: Result<MemStat, String>,
+        set_result: Result<(), String>,
         set_calls: RefCell<Vec<(String, u64)>>,
+    }
+
+    impl MockBackend {
+        fn new(domain: Option<DomainInfo>, stats: MemStat) -> Self {
+            Self {
+                domain: Ok(domain),
+                stats: Ok(stats),
+                set_result: Ok(()),
+                set_calls: RefCell::new(Vec::new()),
+            }
+        }
     }
 
     impl MemoryBackend for MockBackend {
         fn domain_info(&self, _vm: &str) -> Result<Option<DomainInfo>> {
-            Ok(self.domain.clone())
+            match &self.domain {
+                Ok(d) => Ok(d.clone()),
+                Err(e) => anyhow::bail!("{e}"),
+            }
         }
 
         fn memstat(&self, _vm: &str) -> Result<MemStat> {
-            Ok(self.stats.clone())
+            match &self.stats {
+                Ok(s) => Ok(s.clone()),
+                Err(e) => anyhow::bail!("{e}"),
+            }
         }
 
         fn set_memory(&self, vm: &str, _policy: &VmPolicy, target_kib: u64) -> Result<()> {
             self.set_calls
                 .borrow_mut()
                 .push((vm.to_string(), target_kib));
-            Ok(())
+            match &self.set_result {
+                Ok(()) => Ok(()),
+                Err(e) => anyhow::bail!("{e}"),
+            }
         }
     }
 
@@ -575,7 +641,9 @@ mod tests {
             host,
             host_cfg: &host_cfg,
         };
-        ctrl.evaluate(ctx, policy, domain, stats)
+        let decision = ctrl.evaluate(ctx, policy, domain, stats);
+        ctrl.commit_action(now, &decision, stats.and_then(|s| s.last_update));
+        decision
     }
 
     #[test]
@@ -600,7 +668,7 @@ mod tests {
             d,
             Decision::Grow {
                 current_kib: 16 * GIB,
-                target_kib: 20 * GIB,
+                target_kib: 19 * GIB,
                 reason: "usable 2.00 GiB < low 3.00 GiB".to_string(),
             }
         );
@@ -904,11 +972,7 @@ mod tests {
 
     #[test]
     fn dry_run_does_not_invoke_set_memory() {
-        let backend = MockBackend {
-            domain: Some(running_domain()),
-            stats: make_stat(16, 2, 1_000),
-            set_calls: RefCell::new(Vec::new()),
-        };
+        let backend = MockBackend::new(Some(running_domain()), make_stat(16, 2, 1_000));
         let policy = test_policy();
         let host = HostMemoryStatus::default();
         let host_cfg = HostPressureConfig::default();
@@ -931,7 +995,184 @@ mod tests {
         assert!(matches!(d2, Decision::Grow { .. }));
         assert_eq!(
             backend.set_calls.borrow().as_slice(),
-            &[("win11-a".to_string(), 20 * GIB)]
+            &[("win11-a".to_string(), 19 * GIB)]
         );
+    }
+
+    #[test]
+    fn duplicate_resize_blocked_until_last_update_advances() {
+        let mut ctrl = VmController::new();
+        let policy = test_policy();
+        let domain = running_domain();
+        let host = HostMemoryStatus::default();
+        let t0 = Instant::now();
+
+        let s1 = make_stat(16, 2, 1_000);
+        let d1 = eval(
+            &mut ctrl,
+            t0,
+            1_001,
+            &policy,
+            Some(&domain),
+            Some(&s1),
+            &host,
+        );
+        assert!(matches!(d1, Decision::Grow { .. }));
+
+        // Next tick sees updated actual=19G, but last_update is still 1000 and usable is still 2G.
+        let s_stale_lu = make_stat(19, 2, 1_000);
+        let d2 = eval(
+            &mut ctrl,
+            t0 + Duration::from_secs(5),
+            1_006,
+            &policy,
+            Some(&domain),
+            Some(&s_stale_lu),
+            &host,
+        );
+        assert_eq!(d2.tag(), "awaiting_fresh_stats");
+
+        // Once last_update advances with still-low usable, growth resumes.
+        let s_fresh = make_stat(19, 2, 1_007);
+        let d3 = eval(
+            &mut ctrl,
+            t0 + Duration::from_secs(10),
+            1_008,
+            &policy,
+            Some(&domain),
+            Some(&s_fresh),
+            &host,
+        );
+        assert!(matches!(d3, Decision::Grow { .. }));
+    }
+
+    #[test]
+    fn failed_set_memory_does_not_arm_cooldown() {
+        let mut backend = MockBackend::new(
+            Some(running_domain()),
+            MemStat {
+                swap_out_kib: Some(0),
+                ..make_stat(16, 5, 1_000)
+            },
+        );
+        let policy = test_policy();
+        let host = HostMemoryStatus::default();
+        let host_cfg = HostPressureConfig::default();
+        let t0 = Instant::now();
+
+        let mut ctrl = VmController::new();
+        let ctx1 = CycleContext {
+            now: t0,
+            now_unix: 1_001,
+            host: &host,
+            host_cfg: &host_cfg,
+        };
+        let _ = step_vm(&mut ctrl, &backend, &policy, ctx1, false);
+
+        backend.stats = Ok(MemStat {
+            swap_out_kib: Some(50_000),
+            ..make_stat(16, 5, 1_005)
+        });
+        backend.set_result = Err("transient virsh error".to_string());
+        let ctx2 = CycleContext {
+            now: t0 + Duration::from_secs(5),
+            now_unix: 1_006,
+            host: &host,
+            host_cfg: &host_cfg,
+        };
+        let d2 = step_vm(&mut ctrl, &backend, &policy, ctx2, false);
+        assert!(matches!(d2, Decision::Grow { .. }));
+        assert!(ctrl.last_grow_at.is_none());
+        assert!(ctrl.last_action_stats_update.is_none());
+    }
+
+    #[test]
+    fn errors_and_stale_stats_reset_transient_state_and_deduplicate() {
+        let policy = test_policy();
+        let host = HostMemoryStatus::default();
+        let host_cfg = HostPressureConfig::default();
+        let t0 = Instant::now();
+
+        let mut ctrl = VmController::new();
+        let mut backend = MockBackend::new(
+            Some(running_domain()),
+            MemStat {
+                major_fault: Some(1_000),
+                ..make_stat(24, 14, 1_000)
+            },
+        );
+        let ctx1 = CycleContext {
+            now: t0,
+            now_unix: 1_001,
+            host: &host,
+            host_cfg: &host_cfg,
+        };
+        let d1 = step_vm(&mut ctrl, &backend, &policy, ctx1, false);
+        assert_eq!(d1.tag(), "idle_wait");
+        assert!(ctrl.idle_since.is_some());
+        assert_eq!(ctrl.prev_major_fault, Some(1_000));
+
+        // memstat error clears idle_since + counter baselines and sets memstat_error tag.
+        backend.stats = Err("stats error".to_string());
+        let ctx2 = CycleContext {
+            now: t0 + Duration::from_secs(5),
+            now_unix: 1_006,
+            host: &host,
+            host_cfg: &host_cfg,
+        };
+        let d2 = step_vm(&mut ctrl, &backend, &policy, ctx2, false);
+        assert_eq!(d2.tag(), "memstat_error");
+        assert_eq!(ctrl.last_logged_tag, Some("memstat_error"));
+        assert!(ctrl.idle_since.is_none());
+        assert!(ctrl.prev_major_fault.is_none());
+
+        // Subsequent domain_info error also resets transient state.
+        backend.domain = Err("connection lost".to_string());
+        let d3 = step_vm(&mut ctrl, &backend, &policy, ctx2, false);
+        assert_eq!(d3.tag(), "backend_error");
+        assert!(ctrl.idle_since.is_none());
+    }
+
+    #[test]
+    fn host_pressure_never_lengthens_small_timers() {
+        let mut ctrl = VmController::new();
+        let over = VmOverride {
+            shrink_idle_sec: Some(2),
+            shrink_cooldown_sec: Some(2),
+            ..Default::default()
+        };
+        let policy = VmPolicy::from_defaults("win11-a", &VmDefaults::default(), &over);
+        let domain = running_domain();
+        let pressure_host = HostMemoryStatus {
+            under_pressure: true,
+            reason: Some("low mem".to_string()),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+
+        let s1 = make_stat(24, 14, 1_000);
+        let d1 = eval(
+            &mut ctrl,
+            t0,
+            1_001,
+            &policy,
+            Some(&domain),
+            Some(&s1),
+            &pressure_host,
+        );
+        assert_eq!(d1.tag(), "idle_wait");
+
+        // After 2s (original shrink_idle_sec), shrink should trigger without waiting 5s.
+        let s2 = make_stat(24, 14, 1_002);
+        let d2 = eval(
+            &mut ctrl,
+            t0 + Duration::from_secs(2),
+            1_003,
+            &policy,
+            Some(&domain),
+            Some(&s2),
+            &pressure_host,
+        );
+        assert!(matches!(d2, Decision::Shrink { .. }));
     }
 }

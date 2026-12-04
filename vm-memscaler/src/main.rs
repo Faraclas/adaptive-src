@@ -166,11 +166,6 @@ fn run_daemon(cfg: &Config, backend: &dyn MemoryBackend, dry_run: bool, once: bo
 
     loop {
         let cycle_start = Instant::now();
-        let now_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
         let host = read_host_memory(&cfg.host_pressure);
         if host.under_pressure != was_under_pressure {
             if host.under_pressure {
@@ -184,19 +179,24 @@ fn run_daemon(cfg: &Config, backend: &dyn MemoryBackend, dry_run: bool, once: bo
             was_under_pressure = host.under_pressure;
         }
 
-        let ctx = CycleContext {
-            now: cycle_start,
-            now_unix,
-            host: &host,
-            host_cfg: &cfg.host_pressure,
-        };
-
         for policy in &policies {
+            if !running.load(Ordering::SeqCst) {
+                break;
+            }
             let ctrl = controllers
                 .get_mut(&policy.name)
                 .expect("controller registered for every policy");
 
-            step_vm(ctrl, backend, policy, ctx, dry_run);
+            let vm_ctx = CycleContext {
+                now: Instant::now(),
+                now_unix: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                host: &host,
+                host_cfg: &cfg.host_pressure,
+            };
+            step_vm(ctrl, backend, policy, vm_ctx, dry_run);
         }
 
         if once || !running.load(Ordering::SeqCst) {

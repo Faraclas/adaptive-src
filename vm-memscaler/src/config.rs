@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/vm-memscaler.toml";
 pub const VIRTIO_MEM_COMPILED: bool = cfg!(feature = "virtio-mem");
+const MAX_CONFIG_GIB: f64 = 1_048_576.0;
 const KIB_PER_MIB: u64 = 1024;
 const KIB_PER_GIB: f64 = 1024.0 * 1024.0;
 
@@ -117,7 +118,7 @@ impl Default for VmDefaults {
             low_headroom_gib: 3.0,
             target_headroom_gib: 5.0,
             hysteresis_gib: 1.5,
-            grow_step_min_gib: 4.0,
+            grow_step_min_gib: 3.0,
             grow_step_max_gib: 8.0,
             shrink_step_gib: 1.5,
             shrink_idle_sec: 90,
@@ -263,7 +264,18 @@ impl VmPolicy {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_inner(true)
+    }
+
+    fn validate_inner(&self, is_vm: bool) -> Result<()> {
         let label = format!("vm '{}'", self.name);
+
+        if is_vm {
+            validate_identifier(&label, "vm name", &self.name)?;
+        }
+        if let Some(alias) = &self.virtio_mem_alias {
+            validate_identifier(&label, "virtio_mem_alias", alias)?;
+        }
 
         #[cfg(not(feature = "virtio-mem"))]
         if self.mode == ScaleMode::VirtioMem {
@@ -304,6 +316,11 @@ impl VmPolicy {
         if self.hysteresis_gib < 0.0 {
             bail!("{label}: hysteresis_gib must be >= 0");
         }
+        if self.low_headroom_gib == self.target_headroom_gib && self.hysteresis_gib == 0.0 {
+            bail!(
+                "{label}: deadband width is zero (low_headroom_gib == target_headroom_gib and hysteresis_gib == 0)"
+            );
+        }
         if self.grow_step_min_gib <= 0.0 {
             bail!("{label}: grow_step_min_gib must be > 0");
         }
@@ -331,6 +348,16 @@ impl VmPolicy {
                     self.min_gib
                 );
             }
+            if !gib_to_kib(base).is_multiple_of(self.alignment_kib()) {
+                bail!(
+                    "{label}: virtio_mem_base_gib ({base} GiB) must be a multiple of alignment_mib ({} MiB)",
+                    self.alignment_mib
+                );
+            }
+        }
+        #[cfg(feature = "virtio-mem")]
+        if is_vm && self.mode == ScaleMode::VirtioMem && self.virtio_mem_base_gib.is_none() {
+            bail!("{label}: virtio_mem_base_gib must be set explicitly when mode = \"virtio-mem\"");
         }
         Ok(())
     }
@@ -401,7 +428,8 @@ impl Config {
             bail!("host_pressure.target_headroom_scale must be in (0.0, 1.0]");
         }
 
-        VmPolicy::from_defaults("defaults", &self.defaults, &VmOverride::default()).validate()?;
+        VmPolicy::from_defaults("defaults", &self.defaults, &VmOverride::default())
+            .validate_inner(false)?;
 
         for policy in self.resolved_vms() {
             policy.validate()?;
@@ -438,8 +466,22 @@ pub fn kib_to_gib(kib: u64) -> f64 {
 }
 
 fn check_finite(scope: &str, field: &str, value: f64) -> Result<()> {
-    if !value.is_finite() {
-        bail!("{scope}.{field} must be a finite number");
+    if !value.is_finite() || value > MAX_CONFIG_GIB {
+        bail!("{scope}.{field} must be a finite number <= {MAX_CONFIG_GIB}");
+    }
+    Ok(())
+}
+
+fn validate_identifier(scope: &str, field: &str, value: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed != value {
+        bail!("{scope}: {field} must be non-empty without leading/trailing whitespace");
+    }
+    if value.starts_with('-') {
+        bail!("{scope}: {field} '{value}' must not start with '-'");
+    }
+    if value.chars().any(|c| c.is_whitespace() || c == '\0') {
+        bail!("{scope}: {field} '{value}' must not contain whitespace or NUL");
     }
     Ok(())
 }
@@ -524,6 +566,26 @@ target_headroom_gib = 4.0
 "#;
         assert!(Config::parse_str(bad_headroom).is_err());
 
+        let zero_deadband = r#"
+[vms.win11-a]
+low_headroom_gib = 4.0
+target_headroom_gib = 4.0
+hysteresis_gib = 0.0
+"#;
+        assert!(Config::parse_str(zero_deadband).is_err());
+
+        let bad_vm_name = r#"
+[vms."-help"]
+min_gib = 10.0
+"#;
+        assert!(Config::parse_str(bad_vm_name).is_err());
+
+        let empty_alias = r#"
+[vms.win11-a]
+virtio_mem_alias = ""
+"#;
+        assert!(Config::parse_str(empty_alias).is_err());
+
         let unknown_key = r#"
 [defaults]
 bogus_setting = 123
@@ -541,5 +603,21 @@ min_gib = 10.0
 virtio_mem_base_gib = 12.0
 "#;
         assert!(Config::parse_str(bad_base).is_err());
+
+        let missing_base = r#"
+[vms.win11-a]
+mode = "virtio-mem"
+min_gib = 10.0
+"#;
+        assert!(Config::parse_str(missing_base).is_err());
+
+        let unaligned_base = r#"
+[vms.win11-a]
+mode = "virtio-mem"
+min_gib = 12.0
+alignment_mib = 1024
+virtio_mem_base_gib = 8.5
+"#;
+        assert!(Config::parse_str(unaligned_base).is_err());
     }
 }

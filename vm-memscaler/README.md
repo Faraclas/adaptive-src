@@ -11,7 +11,7 @@ trade-offs, and control-loop details.
 allocations with an asymmetric control loop designed for Windows and Linux guests whose
 balloon drivers do not return idle memory automatically:
 
-- **Fast grow:** Immediately expands guest memory (`+4` to `+8` GiB or up to
+- **Fast grow:** Immediately expands guest memory (`+3` to `+8` GiB or up to
   `used + target_headroom_gib`) when guest `usable` memory falls below `low_headroom_gib` or
   when `swap_out` / `major_fault` spikes occur.
 - **Slow shrink:** Gradually reclaims memory (`shrink_step_gib` per cooldown window) only
@@ -75,12 +75,17 @@ Every key under `[defaults]` can be overridden per domain under `[vms.<name>]`:
 - `low_headroom_gib` (`3.0`): Fast-grow threshold for guest `usable` RAM.
 - `target_headroom_gib` (`5.0`): Target free `usable` RAM inside the guest.
 - `hysteresis_gib` (`1.5`): Extra headroom required before the shrink idle timer starts.
-- `grow_step_min_gib` (`4.0`), `grow_step_max_gib` (`8.0`): Fast-grow step bounds.
+- `grow_step_min_gib` (`3.0`), `grow_step_max_gib` (`8.0`): Fast-grow step bounds.
 - `shrink_step_gib` (`1.5`): Slow-shrink step size.
 - `shrink_idle_sec` (`90`), `shrink_cooldown_sec` (`20`), `grow_cooldown_sec` (`10`): Timers.
 - `stats_max_age_sec` (`20`): Maximum acceptable age of `dommemstat` `last_update`.
 - `swap_out_spike_kib` (`32768`), `major_fault_spike` (`500`): Per-poll delta spike thresholds.
 - `min_change_mib` (`256`), `alignment_mib` (`128`): Minimum delta and size alignment.
+
+- **Prerequisites:** Guest domain XML must enable balloon stats polling
+  (`<memballoon model='virtio'><stats period='5'/></memballoon>`) in both `virtio-balloon`
+  and `virtio-mem` modes so `virsh dommemstat` reports `usable` and `last_update`
+  (`period < stats_max_age_sec`).
 
 ## Building & Features
 

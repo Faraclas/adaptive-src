@@ -65,11 +65,17 @@ still allowing `vm-memscaler` to scale live between `12 GiB` and `32 GiB`.
 
 | Aspect | `virtio-balloon` (default) | `virtio-mem` (`USE="virtio-mem"`) |
 | --- | --- | --- |
-| Libvirt command | `virsh setmem <vm> <size> --live` | `virsh update-memory-device <vm> --requested-size <delta> --live` |
+| Libvirt command | `virsh setmem <vm> <size> --live` | `virsh update-memory-device ...` |
 | Guest driver | `balloon.sys` (4 KiB pages) | `viomem.sys` (Windows) / `virtio_mem` (Linux) |
 | Shrink reliability on Windows 11 | High (4 KiB page granularity) | Fragmentation-sensitive (whole-block unplug) |
 | VFIO PCIe passthrough | Incompatible (IOMMU pins all RAM) | Compatible (only plugged blocks mapped) |
-| Domain XML setup | Standard `<memballoon>` | `<maxMemory>`, NUMA node, `<memory model='virtio-mem'>` |
+| Domain XML setup | `<memballoon>` + `<stats period='5'/>` | `<maxMemory>`, NUMA, `virtio-mem` + `<stats period='5'/>` |
+
+Note that libvirt disables guest memory statistics polling by default (`period=0`). Both
+`virtio-balloon` and `virtio-mem` modes require `<memballoon model='virtio'><stats
+period='5'/></memballoon>` (with `period < stats_max_age_sec`) in the domain XML so QEMU
+populates `usable` and `last_update`—do not set `<memballoon model='none'/>` when using
+`virtio-mem`.
 
 `virtio-balloon` is the default and recommended mode whenever VMs do not require VFIO PCIe
 passthrough. Support for `virtio-mem` is gated behind the optional Cargo feature `virtio-mem`
@@ -147,9 +153,13 @@ Idle VMs still never shrink below `min_gib` or starve active guest workloads.
 - **Shutdown & paused VMs:** If `virsh dominfo` reports any state other than `running` (such
   as `in shutdown`, `shut off`, or `paused`), or if the domain is missing, `vm-memscaler`
   resets that VM's idle timer and counter baselines and skips it.
-- **Boot & stale-telemetry guard:** If `actual`, `usable`, `available`, or `last_update` is
-  missing or zero, or if `now - last_update > stats_max_age_sec` (`20s`), the controller
-  resets `idle_since` and holds steady.
+- **Boot & stale-telemetry guard:** If `actual` or `available` is zero, if `actual`,
+  `usable`, `available`, or `last_update` is missing, or if `now - last_update >
+  stats_max_age_sec` (`20s`), the controller resets transient state and holds steady (a
+  zero `usable` reading intentionally triggers fast-grow).
+- **Fresh-sample guard:** After any resize, the controller holds (`awaiting_fresh_stats`)
+  until QEMU's `last_update` timestamp advances so it never resizes twice against stale
+  pre-resize `usable` telemetry.
 - **Guest reboot counter guard:** `swap_out` and `major_fault` deltas are computed only when
   `curr >= prev`. If counters drop after a guest reboot, the baseline resets cleanly without
   false-triggering a grow.

@@ -91,7 +91,26 @@ fn evaluate_status_row(
     };
 
     let stats: Option<MemStat> = match domain.as_ref() {
-        Some(d) if d.state.is_running() => backend.memstat(&policy.name).ok(),
+        Some(d) if d.state.is_running() => match backend.memstat(&policy.name) {
+            Ok(s) => Some(s),
+            Err(err) => {
+                return VmStatusRow {
+                    name: policy.name.clone(),
+                    state: d.state.to_string(),
+                    mode: policy.mode.to_string(),
+                    actual_gib: None,
+                    rss_gib: None,
+                    usable_gib: None,
+                    used_gib: None,
+                    swap_out_kib: None,
+                    major_fault: None,
+                    stats_age_sec: None,
+                    target_gib: None,
+                    action: "error".to_string(),
+                    reason: err.to_string(),
+                };
+            }
+        },
         _ => None,
     };
 

@@ -38,10 +38,10 @@ jobs:
         run: cargo fmt --check
 
       - name: Run clippy (default features)
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run clippy (virtio-mem)
-        run: cargo clippy --all-targets --features virtio-mem -- -D warnings
+        run: cargo clippy --locked --all-targets --features virtio-mem -- -D warnings
 
       - name: Run tests (default features)
         run: cargo test --locked
@@ -67,6 +67,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          EXPECTED_VER="${TAG#vm-memscaler-v}"
+          CARGO_VER=$(sed -n 's/^version = "\(.*\)"/\1/p' vm-memscaler/Cargo.toml | head -n1)
+          if [ "${CARGO_VER}" != "${EXPECTED_VER}" ]; then
+            echo "::error::Tag ${TAG} does not match Cargo.toml version ${CARGO_VER}"
+            exit 1
+          fi
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists."
           else
