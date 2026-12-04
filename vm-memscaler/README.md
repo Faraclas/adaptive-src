@@ -2,6 +2,9 @@
 
 Dynamic host-side memory auto-scaler for libvirt/QEMU virtual machines.
 
+See [Theory of Operation](docs/theory_of_operation.md) for architecture diagrams, backend
+trade-offs, and control-loop details.
+
 ## Overview
 
 `vm-memscaler` polls guest memory statistics via `virsh dommemstat` and adjusts guest memory
@@ -79,12 +82,23 @@ Every key under `[defaults]` can be overridden per domain under `[vms.<name>]`:
 - `swap_out_spike_kib` (`32768`), `major_fault_spike` (`500`): Per-poll delta spike thresholds.
 - `min_change_mib` (`256`), `alignment_mib` (`128`): Minimum delta and size alignment.
 
+## Building & Features
+
+`virtio-balloon` is enabled unconditionally. The `virtio-mem` backend is opt-in via the
+`virtio-mem` Cargo feature (Gentoo `USE="virtio-mem"`):
+
+```sh
+cargo build --release                      # default: virtio-balloon only
+cargo build --release --features virtio-mem
+```
+
 ## `virtio-mem` Escape Hatch
 
 If a VM later uses VFIO PCIe passthrough where `virtio-balloon` cannot shrink pinned DMA
-memory without guest cooperation or device hotplug limits, configure `mode = "virtio-mem"`
-together with `virtio_mem_base_gib` (cold-boot base memory), optional `virtio_mem_alias`, and
-optional `virtio_mem_node`. `vm-memscaler` will translate `target_gib` into
+memory without guest cooperation or device hotplug limits, build with `--features virtio-mem`
+(Gentoo `USE="virtio-mem"`) and configure `mode = "virtio-mem"` together with
+`virtio_mem_base_gib` (cold-boot base memory), optional `virtio_mem_alias`, and optional
+`virtio_mem_node`. `vm-memscaler` will translate `target_gib` into
 `requested_size = target - base` and invoke `virsh update-memory-device --live`.
 
 ## Systemd Service

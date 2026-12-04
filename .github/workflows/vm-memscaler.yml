@@ -37,11 +37,17 @@ jobs:
       - name: Check formatting
         run: cargo fmt --check
 
-      - name: Run clippy
+      - name: Run clippy (default features)
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run tests
+      - name: Run clippy (virtio-mem)
+        run: cargo clippy --all-targets --features virtio-mem -- -D warnings
+
+      - name: Run tests (default features)
         run: cargo test --locked
+
+      - name: Run tests (virtio-mem)
+        run: cargo test --locked --features virtio-mem
 
   release:
     name: Create GitHub Release

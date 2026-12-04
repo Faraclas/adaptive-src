@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/vm-memscaler.toml";
+pub const VIRTIO_MEM_COMPILED: bool = cfg!(feature = "virtio-mem");
 const KIB_PER_MIB: u64 = 1024;
 const KIB_PER_GIB: f64 = 1024.0 * 1024.0;
 
@@ -263,6 +264,14 @@ impl VmPolicy {
 
     pub fn validate(&self) -> Result<()> {
         let label = format!("vm '{}'", self.name);
+
+        #[cfg(not(feature = "virtio-mem"))]
+        if self.mode == ScaleMode::VirtioMem {
+            bail!(
+                "{label}: mode = \"virtio-mem\" is disabled in this build; rebuild with cargo feature \"virtio-mem\" (Gentoo USE=\"virtio-mem\")"
+            );
+        }
+
         check_finite(&label, "min_gib", self.min_gib)?;
         check_finite(&label, "max_gib", self.max_gib)?;
         check_finite(&label, "low_headroom_gib", self.low_headroom_gib)?;
@@ -453,10 +462,7 @@ max_gib = 32.0
 min_gib = 12.0
 
 [vms.win11-b]
-mode = "virtio-mem"
-virtio_mem_alias = "mem0"
-virtio_mem_node = 0
-virtio_mem_base_gib = 8.0
+shrink_idle_sec = 120
 "#;
         let cfg = Config::parse_str(toml).expect("valid config");
         assert_eq!(cfg.daemon.poll_interval_sec, 4);
@@ -467,11 +473,39 @@ virtio_mem_base_gib = 8.0
         assert_eq!(vms[0].min_gib, 12.0);
 
         assert_eq!(vms[1].name, "win11-b");
-        assert_eq!(vms[1].mode, ScaleMode::VirtioMem);
+        assert_eq!(vms[1].mode, ScaleMode::VirtioBalloon);
         assert_eq!(vms[1].min_gib, 10.0);
-        assert_eq!(vms[1].virtio_mem_alias.as_deref(), Some("mem0"));
-        assert_eq!(vms[1].virtio_mem_node, Some(0));
-        assert_eq!(vms[1].virtio_mem_base_gib, Some(8.0));
+        assert_eq!(vms[1].shrink_idle_sec, 120);
+    }
+
+    #[cfg(feature = "virtio-mem")]
+    #[test]
+    fn parses_virtio_mem_overrides_when_enabled() {
+        let toml = r#"
+[vms.win11-b]
+mode = "virtio-mem"
+min_gib = 10.0
+virtio_mem_alias = "mem0"
+virtio_mem_node = 0
+virtio_mem_base_gib = 8.0
+"#;
+        let cfg = Config::parse_str(toml).expect("valid virtio-mem config");
+        let vms = cfg.resolved_vms();
+        assert_eq!(vms[0].mode, ScaleMode::VirtioMem);
+        assert_eq!(vms[0].virtio_mem_alias.as_deref(), Some("mem0"));
+        assert_eq!(vms[0].virtio_mem_node, Some(0));
+        assert_eq!(vms[0].virtio_mem_base_gib, Some(8.0));
+    }
+
+    #[cfg(not(feature = "virtio-mem"))]
+    #[test]
+    fn rejects_virtio_mem_when_feature_disabled() {
+        let toml = r#"
+[vms.win11-b]
+mode = "virtio-mem"
+"#;
+        let err = Config::parse_str(toml).unwrap_err();
+        assert!(err.to_string().contains("virtio-mem"));
     }
 
     #[test]
@@ -497,6 +531,7 @@ bogus_setting = 123
         assert!(Config::parse_str(unknown_key).is_err());
     }
 
+    #[cfg(feature = "virtio-mem")]
     #[test]
     fn rejects_invalid_virtio_mem_base() {
         let bad_base = r#"

@@ -194,7 +194,7 @@ impl MemoryBackend for VirshBackend {
     }
 
     fn set_memory(&self, vm: &str, policy: &VmPolicy, target_kib: u64) -> Result<()> {
-        let args = build_set_memory_args(vm, policy, target_kib);
+        let args = build_set_memory_args(vm, policy, target_kib)?;
         let res = self.run_virsh(&args)?;
         if !res.success {
             bail!(
@@ -208,33 +208,42 @@ impl MemoryBackend for VirshBackend {
     }
 }
 
-pub fn build_set_memory_args(vm: &str, policy: &VmPolicy, target_kib: u64) -> Vec<String> {
+pub fn build_set_memory_args(vm: &str, policy: &VmPolicy, target_kib: u64) -> Result<Vec<String>> {
     match policy.mode {
-        ScaleMode::VirtioBalloon => vec![
+        ScaleMode::VirtioBalloon => Ok(vec![
             "setmem".to_string(),
             vm.to_string(),
             format!("{target_kib}KiB"),
             "--live".to_string(),
-        ],
-        ScaleMode::VirtioMem => {
-            let requested_kib = compute_virtio_mem_requested_kib(policy, target_kib);
-            let mut args = vec!["update-memory-device".to_string(), vm.to_string()];
-            if let Some(alias) = &policy.virtio_mem_alias {
-                args.push("--alias".to_string());
-                args.push(alias.clone());
-            }
-            if let Some(node) = policy.virtio_mem_node {
-                args.push("--node".to_string());
-                args.push(node.to_string());
-            }
-            args.push("--requested-size".to_string());
-            args.push(format!("{requested_kib}KiB"));
-            args.push("--live".to_string());
-            args
-        }
+        ]),
+        ScaleMode::VirtioMem => build_virtio_mem_args(vm, policy, target_kib),
     }
 }
 
+#[cfg(feature = "virtio-mem")]
+fn build_virtio_mem_args(vm: &str, policy: &VmPolicy, target_kib: u64) -> Result<Vec<String>> {
+    let requested_kib = compute_virtio_mem_requested_kib(policy, target_kib);
+    let mut args = vec!["update-memory-device".to_string(), vm.to_string()];
+    if let Some(alias) = &policy.virtio_mem_alias {
+        args.push("--alias".to_string());
+        args.push(alias.clone());
+    }
+    if let Some(node) = policy.virtio_mem_node {
+        args.push("--node".to_string());
+        args.push(node.to_string());
+    }
+    args.push("--requested-size".to_string());
+    args.push(format!("{requested_kib}KiB"));
+    args.push("--live".to_string());
+    Ok(args)
+}
+
+#[cfg(not(feature = "virtio-mem"))]
+fn build_virtio_mem_args(_vm: &str, _policy: &VmPolicy, _target_kib: u64) -> Result<Vec<String>> {
+    bail!("mode = \"virtio-mem\" is disabled in this build; rebuild with feature \"virtio-mem\"")
+}
+
+#[cfg(feature = "virtio-mem")]
 pub fn compute_virtio_mem_requested_kib(policy: &VmPolicy, target_kib: u64) -> u64 {
     let base_kib = policy.virtio_mem_base_kib();
     let align_kib = policy.alignment_kib().max(1024);
@@ -385,14 +394,18 @@ rss 33722708
     }
 
     #[test]
-    fn builds_virtio_balloon_and_virtio_mem_commands() {
+    fn builds_virtio_balloon_command() {
         let balloon =
             VmPolicy::from_defaults("win11-a", &VmDefaults::default(), &VmOverride::default());
         assert_eq!(
-            build_set_memory_args("win11-a", &balloon, 16_777_216),
+            build_set_memory_args("win11-a", &balloon, 16_777_216).unwrap(),
             vec!["setmem", "win11-a", "16777216KiB", "--live"]
         );
+    }
 
+    #[cfg(feature = "virtio-mem")]
+    #[test]
+    fn builds_virtio_mem_command_when_enabled() {
         let vmem_over = VmOverride {
             mode: Some(ScaleMode::VirtioMem),
             min_gib: Some(12.0),
@@ -403,7 +416,7 @@ rss 33722708
         };
         let vmem = VmPolicy::from_defaults("win11-b", &VmDefaults::default(), &vmem_over);
         assert_eq!(
-            build_set_memory_args("win11-b", &vmem, 16 * 1024 * 1024),
+            build_set_memory_args("win11-b", &vmem, 16 * 1024 * 1024).unwrap(),
             vec![
                 "update-memory-device",
                 "win11-b",
@@ -416,5 +429,17 @@ rss 33722708
                 "--live"
             ]
         );
+    }
+
+    #[cfg(not(feature = "virtio-mem"))]
+    #[test]
+    fn rejects_virtio_mem_command_when_disabled() {
+        let vmem_over = VmOverride {
+            mode: Some(ScaleMode::VirtioMem),
+            ..Default::default()
+        };
+        let vmem = VmPolicy::from_defaults("win11-b", &VmDefaults::default(), &vmem_over);
+        let err = build_set_memory_args("win11-b", &vmem, 16 * 1024 * 1024).unwrap_err();
+        assert!(err.to_string().contains("virtio-mem"));
     }
 }

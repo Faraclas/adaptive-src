@@ -1,0 +1,115 @@
+direction: down
+
+title: "vm-memscaler Per-Tick Safety Gates & Recovery Pipeline" {
+  near: top-center
+  shape: text
+  style: {
+    font-size: 20
+    bold: true
+  }
+}
+
+systemd: "systemd Supervisor\nRestart=on-failure (5s) | TimeoutStopSec=15s" {
+  style: {
+    fill: "#EEF2FF"
+    stroke: "#4F46E5"
+    border-radius: 8
+  }
+}
+
+poll: "5s Poll Tick\nRead /proc/meminfo & PSI" {
+  style: {
+    fill: "#F1F5F9"
+    stroke: "#475569"
+    border-radius: 8
+  }
+}
+
+dominfo: "virsh dominfo <vm>\n(10s timeout watchdog)" {
+  style: {
+    fill: "#EFF6FF"
+    stroke: "#2563EB"
+    border-radius: 8
+  }
+}
+
+skip: "SKIP & Reset Timers\n(missing / shut off / paused)" {
+  style: {
+    fill: "#F8FAFC"
+    stroke: "#94A3B8"
+    stroke-dash: 4
+    border-radius: 8
+  }
+}
+
+memstat: "virsh dommemstat <vm>\nCheck actual, usable, available, last_update" {
+  style: {
+    fill: "#EFF6FF"
+    stroke: "#2563EB"
+    border-radius: 8
+  }
+}
+
+hold_stale: "HOLD & Reset Idle Timer\n(missing fields, 0 RAM, or age > 20s)" {
+  style: {
+    fill: "#FEF3C7"
+    stroke: "#D97706"
+    border-radius: 8
+  }
+}
+
+guard: "Clamp [min_gib, min(max_gib, domain_max)]\nMonotonic Counter Guard (curr < prev = reboot)" {
+  style: {
+    fill: "#ECFDF5"
+    stroke: "#059669"
+    border-radius: 8
+  }
+}
+
+grow: "FAST GROW (+4..8 GiB)\nusable < 3 GiB OR swap_out / major_fault spike" {
+  style: {
+    fill: "#FEE2E2"
+    stroke: "#DC2626"
+    border-radius: 8
+  }
+}
+
+deadband: "HOLD Deadband (3.0 - 6.5 GiB)\nReset idle_since; zero thrashing" {
+  style: {
+    fill: "#DCFCE7"
+    stroke: "#16A34A"
+    border-radius: 8
+  }
+}
+
+shrink: "SLOW SHRINK (-1.5 GiB)\nusable > 6.5 GiB for 90s + 20s cooldown\n(0.35x timers under host pressure)" {
+  style: {
+    fill: "#E0F2FE"
+    stroke: "#0284C7"
+    border-radius: 8
+  }
+}
+
+apply: "Apply Live Resize (unless --dry-run)\nvirsh setmem --live | update-memory-device --live" {
+  style: {
+    fill: "#F3E8FF"
+    stroke: "#7C3AED"
+    border-radius: 8
+  }
+}
+
+systemd -> poll: "ExecStart"
+poll -> dominfo
+dominfo -> skip: "Not running / error"
+dominfo -> memstat: "State == running"
+memstat -> hold_stale: "Stale / incomplete"
+memstat -> guard: "Fresh stats"
+guard -> grow: "Low headroom or spike"
+guard -> deadband: "Within target band"
+guard -> shrink: "Idle window elapsed"
+grow -> apply
+shrink -> apply
+apply -> poll: "Next 5s tick"
+deadband -> poll: "Next 5s tick"
+hold_stale -> poll: "Next 5s tick"
+skip -> poll: "Next 5s tick"

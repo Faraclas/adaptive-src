@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use vm_memscaler::backend::{MemoryBackend, VirshBackend};
-use vm_memscaler::config::{Config, DEFAULT_CONFIG_PATH, is_valid_log_level};
+use vm_memscaler::config::{Config, DEFAULT_CONFIG_PATH, VIRTIO_MEM_COMPILED, is_valid_log_level};
 use vm_memscaler::controller::{CycleContext, VmController, step_vm};
 use vm_memscaler::host::read_host_memory;
 use vm_memscaler::status::{collect_status, print_status};
@@ -94,12 +94,18 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::CheckConfig => {
             let vms = cfg.resolved_vms();
+            let virtio_mem_state = if VIRTIO_MEM_COMPILED {
+                "enabled"
+            } else {
+                "disabled"
+            };
             println!(
-                "Configuration {} is valid (uri={}, poll={}s, vms={})",
+                "Configuration {} is valid (uri={}, poll={}s, vms={}, virtio-mem={})",
                 cli.config.display(),
                 cfg.daemon.libvirt_uri,
                 cfg.daemon.poll_interval_sec,
-                vms.len()
+                vms.len(),
+                virtio_mem_state
             );
             Ok(())
         }
