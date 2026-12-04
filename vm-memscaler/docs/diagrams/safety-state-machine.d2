@@ -95,7 +95,7 @@ guard: "Clamp [min_gib, min(max_gib, domain_max)]\nReboot Guard (curr < prev res
   }
 }
 
-grow: "FAST GROW (+3..8 GiB)\nusable < 3 GiB or swap/fault spike" {
+grow: "FAST GROW (+3..8 GiB)\nusable < 3 GiB or in-band spike" {
   style: {
     fill: "#FEE2E2"
     stroke: "#DC2626"

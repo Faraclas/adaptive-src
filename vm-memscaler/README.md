@@ -13,7 +13,8 @@ balloon drivers do not return idle memory automatically:
 
 - **Fast grow:** Immediately expands guest memory (`+3` to `+8` GiB or up to
   `used + target_headroom_gib`) when guest `usable` memory falls below `low_headroom_gib` or
-  when `swap_out` / `major_fault` spikes occur.
+  when `swap_out` / `major_fault` spikes occur while `usable <= target_headroom_gib +
+  hysteresis_gib`.
 - **Slow shrink:** Gradually reclaims memory (`shrink_step_gib` per cooldown window) only
   after `usable` stays above `target_headroom_gib + hysteresis_gib` for `shrink_idle_sec`.
 - **Safety guards:** Skips non-running VMs, holds steady when `last_update` is stale or
