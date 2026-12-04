@@ -258,10 +258,22 @@ impl VmController {
         }
 
         // Fast grow path.
+        // Spike triggers (swap_out / major_fault) only fire when guest headroom is already at or
+        // below the top of the hold deadband (target_headroom + hysteresis), preventing routine
+        // Windows disk-backed hard page faults from growing an idle VM with abundant free RAM.
+        // Setting a spike threshold to 0 disables that trigger.
         let low_headroom_kib = policy.low_headroom_kib();
         let low_headroom = usable < low_headroom_kib;
-        let swap_spike = swap_out_delta >= policy.swap_out_spike_kib;
-        let fault_spike = major_fault_delta >= policy.major_fault_spike;
+        let spike_headroom_cap = policy
+            .target_headroom_kib()
+            .saturating_add(policy.hysteresis_kib());
+        let in_spike_zone = usable <= spike_headroom_cap;
+        let swap_spike = in_spike_zone
+            && policy.swap_out_spike_kib > 0
+            && swap_out_delta >= policy.swap_out_spike_kib;
+        let fault_spike = in_spike_zone
+            && policy.major_fault_spike > 0
+            && major_fault_delta >= policy.major_fault_spike;
 
         if low_headroom || swap_spike || fault_spike {
             self.idle_since = None;
@@ -435,6 +447,21 @@ impl VmController {
     }
 }
 
+fn is_healthy_tag(tag: &str) -> bool {
+    !matches!(
+        tag,
+        "disabled"
+            | "missing_domain"
+            | "not_running"
+            | "backend_error"
+            | "memstat_error"
+            | "missing_stats"
+            | "incomplete_stats"
+            | "zero_stats"
+            | "stale_stats"
+    )
+}
+
 pub fn step_vm(
     ctrl: &mut VmController,
     backend: &dyn MemoryBackend,
@@ -515,12 +542,29 @@ pub fn step_vm(
             }
         }
         Decision::Hold { tag, reason } => {
-            if matches!(
-                *tag,
-                "missing_stats" | "incomplete_stats" | "zero_stats" | "stale_stats"
-            ) && ctrl.last_logged_tag != Some(*tag)
+            if !is_healthy_tag(tag) {
+                if ctrl.last_logged_tag != Some(*tag) {
+                    tracing::warn!(vm = %policy.name, state = %tag, reason = %reason, "holding VM memory");
+                }
+            } else if ctrl
+                .last_logged_tag
+                .is_none_or(|prev| !is_healthy_tag(prev))
             {
-                tracing::warn!(vm = %policy.name, state = %tag, reason = %reason, "holding VM memory");
+                if let Some(s) = stats.as_ref()
+                    && let (Some(actual), Some(raw_usable)) = (s.actual_kib, s.usable_kib)
+                {
+                    let usable = raw_usable.min(actual);
+                    let used = actual.saturating_sub(usable);
+                    tracing::info!(
+                        vm = %policy.name,
+                        mode = %policy.mode,
+                        actual_gib = format_args!("{:.2}", kib_to_gib(actual)),
+                        usable_gib = format_args!("{:.2}", kib_to_gib(usable)),
+                        used_gib = format_args!("{:.2}", kib_to_gib(used)),
+                        state = %tag,
+                        "VM telemetry ready"
+                    );
+                }
             } else {
                 tracing::debug!(vm = %policy.name, state = %tag, reason = %reason, "holding VM memory");
             }
@@ -1174,5 +1218,141 @@ mod tests {
             &pressure_host,
         );
         assert!(matches!(d2, Decision::Shrink { .. }));
+    }
+
+    #[test]
+    fn spikes_ignored_when_usable_above_headroom_band() {
+        let mut ctrl = VmController::new();
+        let policy = test_policy();
+        let domain = running_domain();
+        let host = HostMemoryStatus::default();
+        let t0 = Instant::now();
+
+        let s1 = MemStat {
+            swap_out_kib: Some(1_000),
+            major_fault: Some(5_000),
+            ..make_stat(28, 22, 1_000)
+        };
+        let d1 = eval(
+            &mut ctrl,
+            t0,
+            1_001,
+            &policy,
+            Some(&domain),
+            Some(&s1),
+            &host,
+        );
+        assert_eq!(d1.tag(), "idle_wait");
+
+        let s2 = MemStat {
+            swap_out_kib: Some(66_536),
+            major_fault: Some(10_000),
+            ..make_stat(28, 22, 1_050)
+        };
+        let d2 = eval(
+            &mut ctrl,
+            t0 + Duration::from_secs(50),
+            1_051,
+            &policy,
+            Some(&domain),
+            Some(&s2),
+            &host,
+        );
+        assert_eq!(d2.tag(), "idle_wait");
+
+        let s3 = MemStat {
+            swap_out_kib: Some(66_536),
+            major_fault: Some(15_000),
+            ..make_stat(28, 22, 1_090)
+        };
+        let d3 = eval(
+            &mut ctrl,
+            t0 + Duration::from_secs(90),
+            1_091,
+            &policy,
+            Some(&domain),
+            Some(&s3),
+            &host,
+        );
+        assert!(matches!(d3, Decision::Shrink { .. }));
+    }
+
+    #[test]
+    fn zero_spike_threshold_disables_spike_trigger() {
+        let mut ctrl = VmController::new();
+        let over = VmOverride {
+            swap_out_spike_kib: Some(0),
+            major_fault_spike: Some(0),
+            ..Default::default()
+        };
+        let policy = VmPolicy::from_defaults("win11-a", &VmDefaults::default(), &over);
+        let domain = running_domain();
+        let host = HostMemoryStatus::default();
+        let t0 = Instant::now();
+
+        let s1 = MemStat {
+            swap_out_kib: Some(1_000),
+            major_fault: Some(5_000),
+            ..make_stat(16, 5, 1_000)
+        };
+        let d1 = eval(
+            &mut ctrl,
+            t0,
+            1_001,
+            &policy,
+            Some(&domain),
+            Some(&s1),
+            &host,
+        );
+        assert_eq!(d1.tag(), "in_band");
+
+        let s2 = MemStat {
+            swap_out_kib: Some(66_536),
+            major_fault: Some(10_000),
+            ..make_stat(16, 5, 1_005)
+        };
+        let d2 = eval(
+            &mut ctrl,
+            t0 + Duration::from_secs(5),
+            1_006,
+            &policy,
+            Some(&domain),
+            Some(&s2),
+            &host,
+        );
+        assert_eq!(d2.tag(), "in_band");
+    }
+
+    #[test]
+    fn telemetry_ready_transition_updates_healthy_tag() {
+        let mut backend = MockBackend::new(Some(running_domain()), MemStat::default());
+        let policy = test_policy();
+        let host = HostMemoryStatus::default();
+        let host_cfg = HostPressureConfig::default();
+        let t0 = Instant::now();
+
+        let mut ctrl = VmController::new();
+        let ctx1 = CycleContext {
+            now: t0,
+            now_unix: 1_001,
+            host: &host,
+            host_cfg: &host_cfg,
+        };
+        let d1 = step_vm(&mut ctrl, &backend, &policy, ctx1, false);
+        assert_eq!(d1.tag(), "incomplete_stats");
+        assert_eq!(ctrl.last_logged_tag, Some("incomplete_stats"));
+        assert!(!is_healthy_tag("incomplete_stats"));
+
+        backend.stats = Ok(make_stat(16, 10, 1_005));
+        let ctx2 = CycleContext {
+            now: t0 + Duration::from_secs(5),
+            now_unix: 1_006,
+            host: &host,
+            host_cfg: &host_cfg,
+        };
+        let d2 = step_vm(&mut ctrl, &backend, &policy, ctx2, false);
+        assert_eq!(d2.tag(), "idle_wait");
+        assert_eq!(ctrl.last_logged_tag, Some("idle_wait"));
+        assert!(is_healthy_tag("idle_wait"));
     }
 }

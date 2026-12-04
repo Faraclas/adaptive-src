@@ -79,7 +79,8 @@ Every key under `[defaults]` can be overridden per domain under `[vms.<name>]`:
 - `shrink_step_gib` (`1.5`): Slow-shrink step size.
 - `shrink_idle_sec` (`90`), `shrink_cooldown_sec` (`20`), `grow_cooldown_sec` (`10`): Timers.
 - `stats_max_age_sec` (`20`): Maximum acceptable age of `dommemstat` `last_update`.
-- `swap_out_spike_kib` (`32768`), `major_fault_spike` (`500`): Per-poll delta spike thresholds.
+- `swap_out_spike_kib` (`32768`), `major_fault_spike` (`500`): Per-poll delta spike thresholds
+  (active when `usable <= target_headroom_gib + hysteresis_gib`; `0` disables the trigger).
 - `min_change_mib` (`256`), `alignment_mib` (`128`): Minimum delta and size alignment.
 
 - **Prerequisites:** Guest domain XML must enable balloon stats polling

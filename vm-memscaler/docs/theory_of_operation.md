@@ -101,8 +101,11 @@ thrashing, `vm-memscaler` uses an asymmetric band around guest `usable` free RAM
 Triggered immediately on any single tick when **any** of these hold:
 
 1. **Low headroom:** `usable < low_headroom_gib` (default `< 3.0 GiB`).
-2. **Swap spike:** `swap_out_delta >= swap_out_spike_kib` (default `>= 32 MiB` in one tick).
-3. **Major-fault spike:** `major_fault_delta >= major_fault_spike` (default `>= 500` in one tick).
+2. **Swap spike:** `swap_out_delta >= swap_out_spike_kib` (default `>= 32 MiB` in one tick)
+   when `usable <= target_headroom_gib + hysteresis_gib` (`<= 6.5 GiB` default; `0` disables).
+3. **Major-fault spike:** `major_fault_delta >= major_fault_spike` (default `>= 500` in one tick)
+   when `usable <= target_headroom_gib + hysteresis_gib` (`<= 6.5 GiB` default, ignoring routine
+   Windows disk-backed hard page faults when abundant free RAM is present; `0` disables).
 
 Fast grow immediately clears any active shrink idle timer and computes:
 
