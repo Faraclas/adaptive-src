@@ -4,8 +4,30 @@ title: "vm-memscaler Per-Tick Safety Gates & Recovery Pipeline" {
   near: top-center
   shape: text
   style: {
-    font-size: 20
+    font-size: 30
     bold: true
+    font-color: "#0F172A"
+  }
+}
+
+classes: {
+  gate: {
+    style: {
+      fill: "#EFF6FF"
+      stroke: "#2563EB"
+      stroke-width: 4
+      border-radius: 10
+      font-size: 22
+      font-color: "#0F172A"
+    }
+  }
+  edge_std: {
+    style: {
+      stroke: "#334155"
+      stroke-width: 4
+      font-size: 20
+      font-color: "#1E293B"
+    }
   }
 }
 
@@ -13,7 +35,10 @@ systemd: "systemd Supervisor\nRestart=on-failure (5s) | TimeoutStopSec=15s" {
   style: {
     fill: "#EEF2FF"
     stroke: "#4F46E5"
-    border-radius: 8
+    stroke-width: 4
+    border-radius: 10
+    font-size: 22
+    font-color: "#0F172A"
   }
 }
 
@@ -21,72 +46,85 @@ poll: "5s Poll Tick\nRead /proc/meminfo & PSI" {
   style: {
     fill: "#F1F5F9"
     stroke: "#475569"
-    border-radius: 8
+    stroke-width: 4
+    border-radius: 10
+    font-size: 22
+    font-color: "#0F172A"
   }
 }
 
-dominfo: "virsh dominfo <vm>\n(10s timeout watchdog)" {
-  style: {
-    fill: "#EFF6FF"
-    stroke: "#2563EB"
-    border-radius: 8
-  }
+dominfo: "virsh dominfo <vm>\n10s timeout watchdog" {
+  class: gate
 }
 
 skip: "SKIP & Reset Timers\n(missing / shut off / paused)" {
   style: {
     fill: "#F8FAFC"
-    stroke: "#94A3B8"
-    stroke-dash: 4
-    border-radius: 8
+    stroke: "#64748B"
+    stroke-width: 4
+    stroke-dash: 6
+    border-radius: 10
+    font-size: 21
+    font-color: "#0F172A"
   }
 }
 
-memstat: "virsh dommemstat <vm>\nCheck actual, usable, available, last_update" {
-  style: {
-    fill: "#EFF6FF"
-    stroke: "#2563EB"
-    border-radius: 8
-  }
+memstat: "virsh dommemstat <vm>\nRead actual, usable, available, last_update" {
+  class: gate
 }
 
-hold_stale: "HOLD & Reset Idle Timer\n(missing fields, 0 RAM, or age > 20s)" {
+hold_stale: "HOLD & Reset Idle Timer\n(missing, zero RAM, or age > 20s)" {
   style: {
     fill: "#FEF3C7"
     stroke: "#D97706"
-    border-radius: 8
+    stroke-width: 4
+    border-radius: 10
+    font-size: 21
+    font-color: "#0F172A"
   }
 }
 
-guard: "Clamp [min_gib, min(max_gib, domain_max)]\nMonotonic Counter Guard (curr < prev = reboot)" {
+guard: "Clamp [min_gib, min(max_gib, domain_max)]\nReboot Guard (curr < prev resets baseline)" {
   style: {
     fill: "#ECFDF5"
     stroke: "#059669"
-    border-radius: 8
+    stroke-width: 4
+    border-radius: 10
+    font-size: 22
+    font-color: "#0F172A"
   }
 }
 
-grow: "FAST GROW (+4..8 GiB)\nusable < 3 GiB OR swap_out / major_fault spike" {
+grow: "FAST GROW (+4..8 GiB)\nusable < 3 GiB or swap/fault spike" {
   style: {
     fill: "#FEE2E2"
     stroke: "#DC2626"
-    border-radius: 8
+    stroke-width: 4
+    border-radius: 10
+    font-size: 21
+    font-color: "#0F172A"
   }
 }
 
-deadband: "HOLD Deadband (3.0 - 6.5 GiB)\nReset idle_since; zero thrashing" {
+deadband: "HOLD Deadband\n3.0–6.5 GiB | Zero thrashing" {
   style: {
     fill: "#DCFCE7"
     stroke: "#16A34A"
-    border-radius: 8
+    stroke-width: 4
+    border-radius: 10
+    font-size: 21
+    font-color: "#0F172A"
   }
 }
 
-shrink: "SLOW SHRINK (-1.5 GiB)\nusable > 6.5 GiB for 90s + 20s cooldown\n(0.35x timers under host pressure)" {
+shrink: "SLOW SHRINK (-1.5 GiB)\nusable > 6.5 GiB (0.35x under pressure)" {
   style: {
     fill: "#E0F2FE"
     stroke: "#0284C7"
-    border-radius: 8
+    stroke-width: 4
+    border-radius: 10
+    font-size: 21
+    font-color: "#0F172A"
   }
 }
 
@@ -94,22 +132,31 @@ apply: "Apply Live Resize (unless --dry-run)\nvirsh setmem --live | update-memor
   style: {
     fill: "#F3E8FF"
     stroke: "#7C3AED"
-    border-radius: 8
+    stroke-width: 4
+    border-radius: 10
+    font-size: 22
+    font-color: "#0F172A"
   }
 }
 
-systemd -> poll: "ExecStart"
-poll -> dominfo
-dominfo -> skip: "Not running / error"
-dominfo -> memstat: "State == running"
-memstat -> hold_stale: "Stale / incomplete"
-memstat -> guard: "Fresh stats"
-guard -> grow: "Low headroom or spike"
-guard -> deadband: "Within target band"
-guard -> shrink: "Idle window elapsed"
-grow -> apply
-shrink -> apply
-apply -> poll: "Next 5s tick"
-deadband -> poll: "Next 5s tick"
-hold_stale -> poll: "Next 5s tick"
-skip -> poll: "Next 5s tick"
+footer: "Loop returns on next 5s tick — stateless on disk for instant crash recovery" {
+  near: bottom-center
+  shape: text
+  style: {
+    font-size: 21
+    italic: true
+    font-color: "#475569"
+  }
+}
+
+systemd -> poll: "ExecStart" { class: edge_std }
+poll -> dominfo { class: edge_std }
+dominfo -> skip: "not running" { class: edge_std }
+dominfo -> memstat: "running" { class: edge_std }
+memstat -> hold_stale: "stale / missing" { class: edge_std }
+memstat -> guard: "fresh stats" { class: edge_std }
+guard -> grow: "low / spike" { class: edge_std }
+guard -> deadband: "in band" { class: edge_std }
+guard -> shrink: "idle >= 90s" { class: edge_std }
+grow -> apply { class: edge_std }
+shrink -> apply { class: edge_std }
