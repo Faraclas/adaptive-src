@@ -1,0 +1,14 @@
+[Unit]
+Description=vm-memscaler system tray indicator
+Documentation=https://github.com/Faraclas/adaptive-src/blob/main/vm-memscaler/README.md
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/vm-memscaler-tray
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=graphical-session.target

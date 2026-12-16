@@ -7,6 +7,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/vm-memscaler.toml";
+pub const DEFAULT_STATE_FILE_PATH: &str = "/run/vm-memscaler/state.json";
 pub const VIRTIO_MEM_COMPILED: bool = cfg!(feature = "virtio-mem");
 const MAX_CONFIG_GIB: f64 = 1_048_576.0;
 const KIB_PER_MIB: u64 = 1024;
@@ -46,6 +47,18 @@ pub struct DaemonConfig {
     pub log_level: String,
     pub virsh_bin: String,
     pub virsh_timeout_sec: u64,
+    pub state_file: String,
+}
+
+impl DaemonConfig {
+    pub fn state_file_path(&self) -> Option<&Path> {
+        let trimmed = self.state_file.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(Path::new(trimmed))
+        }
+    }
 }
 
 impl Default for DaemonConfig {
@@ -56,6 +69,7 @@ impl Default for DaemonConfig {
             log_level: "info".to_string(),
             virsh_bin: "virsh".to_string(),
             virsh_timeout_sec: 10,
+            state_file: DEFAULT_STATE_FILE_PATH.to_string(),
         }
     }
 }

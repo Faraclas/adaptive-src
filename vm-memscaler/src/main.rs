@@ -11,9 +11,12 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use vm_memscaler::backend::{MemoryBackend, VirshBackend};
-use vm_memscaler::config::{Config, DEFAULT_CONFIG_PATH, VIRTIO_MEM_COMPILED, is_valid_log_level};
-use vm_memscaler::controller::{CycleContext, VmController, step_vm};
+use vm_memscaler::config::{
+    Config, DEFAULT_CONFIG_PATH, VIRTIO_MEM_COMPILED, is_valid_log_level, kib_to_gib,
+};
+use vm_memscaler::controller::{CycleContext, VmController, step_vm_with_state};
 use vm_memscaler::host::read_host_memory;
+use vm_memscaler::state::{RuntimeState, STATE_SCHEMA_VERSION, write_state_atomic};
 use vm_memscaler::status::{collect_status, print_status};
 
 #[derive(Debug, Parser)]
@@ -162,7 +165,9 @@ fn run_daemon(cfg: &Config, backend: &dyn MemoryBackend, dry_run: bool, once: bo
         .map(|p| (p.name.clone(), VmController::new()))
         .collect();
     let mut was_under_pressure = false;
+    let mut state_write_warned = false;
     let poll_interval = Duration::from_secs(cfg.daemon.poll_interval_sec);
+    let release_poll_interval = Duration::from_secs(cfg.daemon.poll_interval_sec.min(2));
 
     loop {
         let cycle_start = Instant::now();
@@ -179,6 +184,7 @@ fn run_daemon(cfg: &Config, backend: &dyn MemoryBackend, dry_run: bool, once: bo
             was_under_pressure = host.under_pressure;
         }
 
+        let mut vm_states = Vec::with_capacity(policies.len());
         for policy in &policies {
             if !running.load(Ordering::SeqCst) {
                 break;
@@ -196,7 +202,45 @@ fn run_daemon(cfg: &Config, backend: &dyn MemoryBackend, dry_run: bool, once: bo
                 host: &host,
                 host_cfg: &cfg.host_pressure,
             };
-            step_vm(ctrl, backend, policy, vm_ctx, dry_run);
+            let (_, vm_state) = step_vm_with_state(ctrl, backend, policy, vm_ctx, dry_run);
+            vm_states.push(vm_state);
+        }
+
+        let any_releasing = vm_states.iter().any(|v| {
+            v.balloon_release.as_ref().is_some_and(|r| r.active) || v.state == "in shutdown"
+        });
+        let active_poll_interval = if any_releasing {
+            release_poll_interval
+        } else {
+            poll_interval
+        };
+
+        if let Some(state_path) = cfg.daemon.state_file_path() {
+            let now_unix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let runtime_state = RuntimeState {
+                schema_version: STATE_SCHEMA_VERSION,
+                updated_at_unix: now_unix,
+                poll_interval_sec: active_poll_interval.as_secs().max(1),
+                libvirt_uri: cfg.daemon.libvirt_uri.clone(),
+                host_total_gib: host.total_kib.map(kib_to_gib),
+                host_available_gib: host.available_kib.map(kib_to_gib),
+                host_psi_some_avg10: host.psi_some_avg10,
+                host_under_pressure: host.under_pressure,
+                host_pressure_reason: host.reason.clone(),
+                vms: vm_states,
+            };
+            match write_state_atomic(state_path, &runtime_state) {
+                Ok(()) => state_write_warned = false,
+                Err(err) => {
+                    if !state_write_warned {
+                        warn!(path = %state_path.display(), error = %err, "failed to write runtime state file");
+                        state_write_warned = true;
+                    }
+                }
+            }
         }
 
         if once || !running.load(Ordering::SeqCst) {
@@ -204,7 +248,7 @@ fn run_daemon(cfg: &Config, backend: &dyn MemoryBackend, dry_run: bool, once: bo
         }
 
         let elapsed = cycle_start.elapsed();
-        let mut remaining = poll_interval.saturating_sub(elapsed);
+        let mut remaining = active_poll_interval.saturating_sub(elapsed);
         while !remaining.is_zero() && running.load(Ordering::SeqCst) {
             let slice = remaining.min(Duration::from_millis(200));
             thread::sleep(slice);
@@ -214,6 +258,10 @@ fn run_daemon(cfg: &Config, backend: &dyn MemoryBackend, dry_run: bool, once: bo
         if !running.load(Ordering::SeqCst) {
             break;
         }
+    }
+
+    if !once && let Some(state_path) = cfg.daemon.state_file_path() {
+        let _ = std::fs::remove_file(state_path);
     }
 
     info!("vm-memscaler stopped");

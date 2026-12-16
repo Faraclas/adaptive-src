@@ -1,20 +1,31 @@
 [package]
 name = "vm-memscaler"
-version = "0.2.3"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 description = "Dynamic host-side memory auto-scaler for libvirt/QEMU VMs"
 readme = "README.md"
 
+[[bin]]
+name = "vm-memscaler"
+path = "src/main.rs"
+
+[[bin]]
+name = "vm-memscaler-tray"
+path = "src/bin/vm-memscaler-tray.rs"
+required-features = ["tray"]
+
 [features]
 default = []
 virtio-mem = []
+tray = ["dep:ksni"]
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

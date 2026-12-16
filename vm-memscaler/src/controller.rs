@@ -1,8 +1,16 @@
 use std::time::{Duration, Instant};
 
 use crate::backend::{DomainInfo, DomainState, MemStat, MemoryBackend};
-use crate::config::{HostPressureConfig, VmPolicy, gib_to_kib, kib_to_gib};
+use crate::config::{HostPressureConfig, ScaleMode, VmPolicy, gib_to_kib, kib_to_gib};
 use crate::host::HostMemoryStatus;
+use crate::state::{BalloonReleaseStatus, VmRuntimeState};
+
+/// Minimum host RSS excess above `actual` before balloon release can be detected.
+const RSS_RELEASE_MIN_EXCESS_KIB: u64 = 256 * 1024;
+/// Host RSS excess above `actual` that immediately indicates balloon release even on a single poll.
+const RSS_RELEASE_IMMEDIATE_EXCESS_KIB: u64 = 512 * 1024;
+/// Minimum host RSS increase between consecutive polls while guest stats are absent.
+const RSS_RELEASE_STEP_KIB: u64 = 32 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
@@ -79,12 +87,19 @@ pub struct VmController {
     prev_swap_out: Option<u64>,
     prev_major_fault: Option<u64>,
     last_action_stats_update: Option<u64>,
+    prev_missing_usable_rss: Option<u64>,
+    release_start: Option<(Instant, u64)>,
+    balloon_release: Option<BalloonReleaseStatus>,
     pub last_logged_tag: Option<&'static str>,
 }
 
 impl VmController {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn balloon_release(&self) -> Option<&BalloonReleaseStatus> {
+        self.balloon_release.as_ref()
     }
 
     pub fn reset_transient(&mut self) {
@@ -94,10 +109,84 @@ impl VmController {
         self.last_action_stats_update = None;
     }
 
+    fn reset_release(&mut self) {
+        self.prev_missing_usable_rss = None;
+        self.release_start = None;
+        self.balloon_release = None;
+    }
+
     fn reset_lifecycle(&mut self) {
         self.reset_transient();
+        self.reset_release();
         self.last_grow_at = None;
         self.last_shrink_at = None;
+    }
+
+    fn detect_balloon_release(
+        &mut self,
+        now: Instant,
+        policy: &VmPolicy,
+        domain: &DomainInfo,
+        stats: &MemStat,
+    ) -> Option<BalloonReleaseStatus> {
+        if policy.mode != ScaleMode::VirtioBalloon || stats.usable_kib.is_some() {
+            self.reset_release();
+            return None;
+        }
+
+        let (Some(actual), Some(rss)) = (stats.actual_kib, stats.rss_kib) else {
+            self.reset_release();
+            return None;
+        };
+
+        let ceiling_kib = domain.max_memory_kib;
+        if actual == 0 || ceiling_kib <= actual {
+            self.reset_release();
+            return None;
+        }
+
+        let excess = rss.saturating_sub(actual);
+        let stepped_up = self
+            .prev_missing_usable_rss
+            .is_some_and(|prev| rss > prev.saturating_add(RSS_RELEASE_STEP_KIB));
+        let already_releasing = self.release_start.is_some();
+
+        self.prev_missing_usable_rss = Some(rss);
+
+        let is_releasing = excess >= RSS_RELEASE_MIN_EXCESS_KIB
+            && (already_releasing || stepped_up || excess >= RSS_RELEASE_IMMEDIATE_EXCESS_KIB);
+
+        if !is_releasing {
+            self.release_start = None;
+            self.balloon_release = None;
+            return None;
+        }
+
+        let (start_at, start_rss) = *self.release_start.get_or_insert((now, rss));
+        let total_gap = (ceiling_kib - actual) as f64;
+        let progress_pct = ((excess as f64 / total_gap) * 100.0).clamp(0.0, 100.0);
+
+        let elapsed_sec = now.duration_since(start_at).as_secs_f64();
+        let (rate_mib_per_sec, eta_sec) = if elapsed_sec >= 2.0 && rss > start_rss {
+            let rate_kib_s = (rss - start_rss) as f64 / elapsed_sec;
+            let remaining_kib = ceiling_kib.saturating_sub(rss);
+            let eta = (remaining_kib as f64 / rate_kib_s).round() as u64;
+            (Some(rate_kib_s / 1024.0), Some(eta))
+        } else {
+            (None, None)
+        };
+
+        let status = BalloonReleaseStatus {
+            active: true,
+            actual_gib: kib_to_gib(actual),
+            rss_gib: kib_to_gib(rss),
+            ceiling_gib: kib_to_gib(ceiling_kib),
+            progress_pct,
+            rate_mib_per_sec,
+            eta_sec,
+        };
+        self.balloon_release = Some(status.clone());
+        Some(status)
     }
 
     pub fn commit_action(
@@ -169,11 +258,26 @@ impl VmController {
             stats.last_update,
         ) else {
             self.reset_transient();
+            if let Some(rel) = self.detect_balloon_release(now, policy, domain, stats) {
+                let eta_note = rel
+                    .eta_sec
+                    .map(|s| format!(", ~{}", format_eta(s)))
+                    .unwrap_or_default();
+                return Decision::Hold {
+                    tag: "balloon_releasing",
+                    reason: format!(
+                        "releasing balloon memory ({:.0}%, RSS {:.2}/{:.2} GiB{eta_note})",
+                        rel.progress_pct, rel.rss_gib, rel.ceiling_gib
+                    ),
+                };
+            }
             return Decision::Hold {
                 tag: "incomplete_stats",
                 reason: "missing actual/usable/available/last_update".to_string(),
             };
         };
+
+        self.reset_release();
 
         if actual == 0 || available == 0 {
             self.reset_transient();
@@ -447,6 +551,14 @@ impl VmController {
     }
 }
 
+pub fn format_eta(sec: u64) -> String {
+    if sec >= 60 {
+        format!("{}m {:02}s", sec / 60, sec % 60)
+    } else {
+        format!("{sec}s")
+    }
+}
+
 fn is_healthy_tag(tag: &str) -> bool {
     !matches!(
         tag,
@@ -457,6 +569,7 @@ fn is_healthy_tag(tag: &str) -> bool {
             | "memstat_error"
             | "missing_stats"
             | "incomplete_stats"
+            | "balloon_releasing"
             | "zero_stats"
             | "stale_stats"
     )
@@ -469,6 +582,16 @@ pub fn step_vm(
     ctx: CycleContext<'_>,
     dry_run: bool,
 ) -> Decision {
+    step_vm_with_state(ctrl, backend, policy, ctx, dry_run).0
+}
+
+pub fn step_vm_with_state(
+    ctrl: &mut VmController,
+    backend: &dyn MemoryBackend,
+    policy: &VmPolicy,
+    ctx: CycleContext<'_>,
+    dry_run: bool,
+) -> (Decision, VmRuntimeState) {
     let domain = match backend.domain_info(&policy.name) {
         Ok(d) => d,
         Err(err) => {
@@ -477,10 +600,13 @@ pub fn step_vm(
                 tracing::warn!(vm = %policy.name, error = %err, "failed to query domain info");
                 ctrl.last_logged_tag = Some("backend_error");
             }
-            return Decision::Hold {
+            let decision = Decision::Hold {
                 tag: "backend_error",
                 reason: err.to_string(),
             };
+            let vm_state =
+                build_vm_runtime_state(policy, None, None, &decision, None, ctx.now_unix);
+            return (decision, vm_state);
         }
     };
 
@@ -493,10 +619,19 @@ pub fn step_vm(
                     tracing::warn!(vm = %policy.name, error = %err, "failed to query dommemstat");
                     ctrl.last_logged_tag = Some("memstat_error");
                 }
-                return Decision::Hold {
+                let decision = Decision::Hold {
                     tag: "memstat_error",
                     reason: err.to_string(),
                 };
+                let vm_state = build_vm_runtime_state(
+                    policy,
+                    domain.as_ref(),
+                    None,
+                    &decision,
+                    None,
+                    ctx.now_unix,
+                );
+                return (decision, vm_state);
             }
         },
         _ => None,
@@ -542,7 +677,13 @@ pub fn step_vm(
             }
         }
         Decision::Hold { tag, reason } => {
-            if !is_healthy_tag(tag) {
+            if *tag == "balloon_releasing" {
+                if ctrl.last_logged_tag != Some(*tag) {
+                    tracing::info!(vm = %policy.name, state = %tag, reason = %reason, "guest releasing balloon memory");
+                } else {
+                    tracing::debug!(vm = %policy.name, state = %tag, reason = %reason, "guest releasing balloon memory");
+                }
+            } else if !is_healthy_tag(tag) {
                 if ctrl.last_logged_tag != Some(*tag) {
                     tracing::warn!(vm = %policy.name, state = %tag, reason = %reason, "holding VM memory");
                 }
@@ -572,7 +713,62 @@ pub fn step_vm(
         }
     }
 
-    decision
+    let vm_state = build_vm_runtime_state(
+        policy,
+        domain.as_ref(),
+        stats.as_ref(),
+        &decision,
+        ctrl.balloon_release().cloned(),
+        ctx.now_unix,
+    );
+    (decision, vm_state)
+}
+
+fn build_vm_runtime_state(
+    policy: &VmPolicy,
+    domain: Option<&DomainInfo>,
+    stats: Option<&MemStat>,
+    decision: &Decision,
+    balloon_release: Option<BalloonReleaseStatus>,
+    now_unix: u64,
+) -> VmRuntimeState {
+    let actual_kib = stats.and_then(|s| s.actual_kib);
+    let usable_kib = stats.and_then(|s| s.usable_kib);
+    let used_kib = match (actual_kib, usable_kib) {
+        (Some(a), Some(u)) => Some(a.saturating_sub(u.min(a))),
+        _ => None,
+    };
+    let stats_age_sec = stats
+        .and_then(|s| s.last_update)
+        .map(|lu| now_unix.saturating_sub(lu));
+    let target_gib = match decision {
+        Decision::Grow { target_kib, .. } | Decision::Shrink { target_kib, .. } => {
+            Some(kib_to_gib(*target_kib))
+        }
+        Decision::Hold { .. } => actual_kib.map(kib_to_gib),
+        Decision::Skip { .. } => None,
+    };
+
+    VmRuntimeState {
+        name: policy.name.clone(),
+        state: domain
+            .map(|d| d.state.to_string())
+            .unwrap_or_else(|| "missing".to_string()),
+        mode: policy.mode.to_string(),
+        min_gib: policy.min_gib,
+        max_gib: policy.max_gib,
+        domain_max_gib: domain.map(|d| kib_to_gib(d.max_memory_kib)),
+        actual_gib: actual_kib.map(kib_to_gib),
+        rss_gib: stats.and_then(|s| s.rss_kib).map(kib_to_gib),
+        usable_gib: usable_kib.map(kib_to_gib),
+        used_gib: used_kib.map(kib_to_gib),
+        stats_age_sec,
+        target_gib,
+        action: decision.action_label().to_string(),
+        tag: decision.tag().to_string(),
+        reason: decision.reason().to_string(),
+        balloon_release,
+    }
 }
 
 pub fn align_up_kib(val: u64, align: u64) -> u64 {
@@ -1354,5 +1550,123 @@ mod tests {
         assert_eq!(d2.tag(), "idle_wait");
         assert_eq!(ctrl.last_logged_tag, Some("idle_wait"));
         assert!(is_healthy_tag("idle_wait"));
+    }
+
+    #[test]
+    fn detects_balloon_release_during_windows_shutdown() {
+        let mut ctrl = VmController::new();
+        let policy =
+            VmPolicy::from_defaults("bobcat", &VmDefaults::default(), &VmOverride::default());
+        let domain = running_domain(); // max_memory = 32 GiB
+        let host = HostMemoryStatus::default();
+        let t0 = Instant::now();
+
+        // 1. blnsvr.exe just stopped: usable vanishes, RSS still near actual (12 GiB + 144 MiB).
+        let s1 = MemStat {
+            actual_kib: Some(12 * 1024 * 1024),
+            rss_kib: Some(12 * 1024 * 1024 + 144 * 1024),
+            last_update: Some(1_000),
+            ..Default::default()
+        };
+        let d1 = eval(
+            &mut ctrl,
+            t0,
+            1_001,
+            &policy,
+            Some(&domain),
+            Some(&s1),
+            &host,
+        );
+        assert_eq!(d1.tag(), "incomplete_stats");
+        assert!(ctrl.balloon_release().is_none());
+
+        // 2. 10s later: balloon.sys releasing pages, RSS climbed to 13.0 GiB (+1.0 GiB above actual).
+        let s2 = MemStat {
+            actual_kib: Some(12 * 1024 * 1024),
+            rss_kib: Some(13 * 1024 * 1024),
+            last_update: Some(1_000),
+            ..Default::default()
+        };
+        let d2 = eval(
+            &mut ctrl,
+            t0 + Duration::from_secs(10),
+            1_011,
+            &policy,
+            Some(&domain),
+            Some(&s2),
+            &host,
+        );
+        assert_eq!(d2.tag(), "balloon_releasing");
+        let r2 = ctrl.balloon_release().expect("release detected");
+        assert!(r2.active);
+        assert!((r2.progress_pct - 5.0).abs() < 0.1);
+        assert!(r2.eta_sec.is_none()); // first release sample
+
+        // 3. 100s later (90s after release started): RSS at 22.0 GiB (50% of 12->32 GiB gap).
+        let s3 = MemStat {
+            actual_kib: Some(12 * 1024 * 1024),
+            rss_kib: Some(22 * 1024 * 1024),
+            last_update: Some(1_000),
+            ..Default::default()
+        };
+        let d3 = eval(
+            &mut ctrl,
+            t0 + Duration::from_secs(100),
+            1_101,
+            &policy,
+            Some(&domain),
+            Some(&s3),
+            &host,
+        );
+        assert_eq!(d3.tag(), "balloon_releasing");
+        let r3 = ctrl.balloon_release().expect("release still active");
+        assert!((r3.progress_pct - 50.0).abs() < 0.1);
+        assert!(r3.rate_mib_per_sec.is_some_and(|r| r > 90.0 && r < 115.0));
+        assert!(r3.eta_sec.is_some_and(|e| e > 80 && e < 120));
+
+        // 4. Domain powers off -> release state clears.
+        let shut_off = DomainInfo {
+            state: DomainState::ShutOff,
+            max_memory_kib: 32 * 1024 * 1024,
+            used_memory_kib: None,
+        };
+        let d4 = eval(
+            &mut ctrl,
+            t0 + Duration::from_secs(190),
+            1_191,
+            &policy,
+            Some(&shut_off),
+            None,
+            &host,
+        );
+        assert_eq!(d4.tag(), "not_running");
+        assert!(ctrl.balloon_release().is_none());
+    }
+
+    #[test]
+    fn boot_with_missing_usable_does_not_false_trigger_release() {
+        let mut ctrl = VmController::new();
+        let policy =
+            VmPolicy::from_defaults("bobcat", &VmDefaults::default(), &VmOverride::default());
+        let domain = running_domain();
+        let host = HostMemoryStatus::default();
+        let t0 = Instant::now();
+
+        let s1 = MemStat {
+            actual_kib: Some(12 * 1024 * 1024),
+            rss_kib: Some(8 * 1024 * 1024),
+            ..Default::default()
+        };
+        let d1 = eval(
+            &mut ctrl,
+            t0,
+            1_000,
+            &policy,
+            Some(&domain),
+            Some(&s1),
+            &host,
+        );
+        assert_eq!(d1.tag(), "incomplete_stats");
+        assert!(ctrl.balloon_release().is_none());
     }
 }

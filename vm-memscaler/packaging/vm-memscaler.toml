@@ -8,6 +8,7 @@ poll_interval_sec = 5
 log_level = "info"
 virsh_bin = "virsh"
 virsh_timeout_sec = 10
+state_file = "/run/vm-memscaler/state.json"
 
 [host_pressure]
 enabled = true

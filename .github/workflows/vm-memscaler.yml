@@ -43,11 +43,17 @@ jobs:
       - name: Run clippy (virtio-mem)
         run: cargo clippy --locked --all-targets --features virtio-mem -- -D warnings
 
+      - name: Run clippy (all features)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
       - name: Run tests (default features)
         run: cargo test --locked
 
       - name: Run tests (virtio-mem)
         run: cargo test --locked --features virtio-mem
+
+      - name: Run tests (all features)
+        run: cargo test --locked --all-features
 
   release:
     name: Create GitHub Release

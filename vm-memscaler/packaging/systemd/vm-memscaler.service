@@ -10,6 +10,8 @@ ExecStart=/usr/bin/vm-memscaler --config /etc/vm-memscaler.toml run
 Restart=on-failure
 RestartSec=5s
 TimeoutStopSec=15s
+RuntimeDirectory=vm-memscaler
+RuntimeDirectoryMode=0755
 
 CapabilityBoundingSet=
 NoNewPrivileges=yes

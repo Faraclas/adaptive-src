@@ -55,6 +55,7 @@ See [`packaging/vm-memscaler.toml`](packaging/vm-memscaler.toml) for the default
 | `log_level` | `"info"` | Default tracing log level |
 | `virsh_bin` | `"virsh"` | Path or binary name for `virsh` |
 | `virsh_timeout_sec` | `10` | Per-invocation timeout for `virsh` |
+| `state_file` | `"/run/vm-memscaler/state.json"` | Atomic runtime JSON snapshot path (`""` disables) |
 
 ### `[host_pressure]`
 
@@ -91,12 +92,32 @@ Every key under `[defaults]` can be overridden per domain under `[vms.<name>]`:
 
 ## Building & Features
 
-`virtio-balloon` is enabled unconditionally. The `virtio-mem` backend is opt-in via the
-`virtio-mem` Cargo feature (Gentoo `USE="virtio-mem"`):
+`virtio-balloon` is enabled unconditionally. Optional features:
+
+- `virtio-mem` (Gentoo `USE="virtio-mem"`): enables the `virtio-mem` hotplug backend.
+- `tray` (Gentoo `USE="tray"`): builds the `vm-memscaler-tray` StatusNotifierItem system
+  tray client (pure Rust via `ksni` / `zbus`, no GTK/C dependencies).
 
 ```sh
-cargo build --release                      # default: virtio-balloon only
+cargo build --release                      # default: virtio-balloon daemon only
 cargo build --release --features virtio-mem
+cargo build --release --features tray
+cargo build --release --all-features
+```
+
+## System Tray Indicator (`vm-memscaler-tray`)
+
+When built with `--features tray`, `vm-memscaler-tray` watches `/run/vm-memscaler/state.json`
+and displays a StatusNotifierItem (compatible with GNOME `appindicatorsupport` / KDE) icon:
+
+- **No border (muted):** no VMs running (or daemon offline).
+- **Green border:** one or more VMs running.
+- **Pulsing orange border:** a Windows guest is actively releasing inflated `virtio-balloon`
+  pages during shutdown/reboot (detected as guest stats vanish while host `rss` climbs toward
+  domain `max_memory`), with live progress `%`, host RSS growth, and ETA in the popup menu.
+
+```sh
+systemctl --user enable --now vm-memscaler-tray.service
 ```
 
 ## `virtio-mem` Escape Hatch

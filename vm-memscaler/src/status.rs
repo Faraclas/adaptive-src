@@ -7,6 +7,7 @@ use crate::backend::{DomainInfo, MemStat, MemoryBackend};
 use crate::config::{Config, VmPolicy, kib_to_gib};
 use crate::controller::{CycleContext, Decision, VmController};
 use crate::host::{HostMemoryStatus, read_host_memory};
+use crate::state::BalloonReleaseStatus;
 
 #[derive(Debug, Serialize)]
 pub struct StatusReport {
@@ -34,6 +35,8 @@ pub struct VmStatusRow {
     pub target_gib: Option<f64>,
     pub action: String,
     pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub balloon_release: Option<BalloonReleaseStatus>,
 }
 
 pub fn collect_status(cfg: &Config, backend: &dyn MemoryBackend) -> StatusReport {
@@ -86,6 +89,7 @@ fn evaluate_status_row(
                 target_gib: None,
                 action: "error".to_string(),
                 reason: err.to_string(),
+                balloon_release: None,
             };
         }
     };
@@ -108,6 +112,7 @@ fn evaluate_status_row(
                     target_gib: None,
                     action: "error".to_string(),
                     reason: err.to_string(),
+                    balloon_release: None,
                 };
             }
         },
@@ -158,6 +163,7 @@ fn evaluate_status_row(
         target_gib,
         action: decision.action_label().to_string(),
         reason: decision.reason().to_string(),
+        balloon_release: ctrl.balloon_release().cloned(),
     }
 }
 
